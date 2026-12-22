@@ -54,6 +54,17 @@ def go(driver, view):
     wait(driver).until(EC.visibility_of_element_located((By.ID, "view-" + view)))
 
 
+def wait_options(driver, select_id, minimum=2):
+    """Dropdowns are filled from the API a moment after the page opens - wait for them."""
+    wait(driver).until(lambda d: len(Select(d.find_element(By.ID, select_id)).options) >= minimum)
+
+
+def body_pills(driver):
+    """Severity badge texts currently shown in the incident table (JS read = no stale elements)."""
+    return driver.execute_script(
+        "return [...document.querySelectorAll('#incident-body .pill')].map(e => e.textContent.trim())")
+
+
 def table_has(driver, body_id, text):
     wait(driver).until(EC.text_to_be_present_in_element((By.ID, body_id), text))
 
@@ -111,6 +122,8 @@ def test_04_sidebar_navigation_across_modules(driver):
 def test_05_add_incident_with_asset_and_assignee(driver):
     """Form behaviour: add an incident, assign it, and see it in the table (stored in the DB)."""
     go(driver, "incidents")
+    wait_options(driver, "asset")
+    wait_options(driver, "assignee")
     driver.find_element(By.ID, "title").send_keys(STATE["incident"])
     Select(driver.find_element(By.ID, "asset")).select_by_value("web-portal")
     Select(driver.find_element(By.ID, "severity")).select_by_visible_text("High")
@@ -131,16 +144,14 @@ def test_06_search_and_filter_incidents(driver):
     search = driver.find_element(By.ID, "search-input")
     search.clear()
     search.send_keys(RUN_ID)
-    time.sleep(1)
-    rows = driver.find_elements(By.CSS_SELECTOR, "#incident-body tr")
-    assert len(rows) == 1 and STATE["incident"] in rows[0].text
+    wait(driver).until(lambda d: len(body_pills(d)) == 1)
+    assert STATE["incident"] in driver.find_element(By.ID, "incident-body").text
     search.clear()
     Select(driver.find_element(By.ID, "filter-severity")).select_by_visible_text("Critical")
-    time.sleep(1)
-    pills = driver.find_elements(By.CSS_SELECTOR, "#incident-body .pill")
-    assert pills and all(p.text == "Critical" for p in pills)
+    wait(driver).until(lambda d: len(body_pills(d)) >= 1 and set(body_pills(d)) == {"Critical"})
     shot(driver, "06_filter_critical")
     Select(driver.find_element(By.ID, "filter-severity")).select_by_visible_text("All severities")
+    wait(driver).until(lambda d: len(body_pills(d)) > 1)
 
 
 def test_07_add_asset(driver):
