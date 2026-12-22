@@ -22,6 +22,10 @@ spec:
           env:
             - name: DB_HOST
               value: db
+            # Kubernetes auto-creates DB_PORT="tcp://<ip>:5432" because a Service is named "db".
+            # Set it explicitly so the backend gets a plain port number.
+            - name: DB_PORT
+              value: "5432"
             - name: DB_NAME
               valueFrom: { secretKeyRef: { name: vulntrack-secret, key: POSTGRES_DB } }
             - name: DB_USER
