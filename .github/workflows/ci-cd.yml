@@ -1,0 +1,156 @@
+name: VulnTrack CI/CD
+
+# B2: pipeline runs on every push and on every pull request
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  IMAGE_PREFIX: ${{ secrets.DOCKERHUB_USERNAME }}/vulntrack
+
+jobs:
+  # ---------------------------------------------------------------- 1. BUILD
+  build:
+    name: 1 - Build (frontend + backend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build backend (install deps + syntax check)
+        run: |
+          pip install -r backend/requirements.txt
+          python -m py_compile backend/app.py
+
+      - name: Build frontend (check files + JS syntax)
+        run: |
+          test -f frontend/index.html
+          node --check frontend/app.js
+
+      - name: Build all Docker images
+        run: docker compose build
+
+  # ---------------------------------------------------------------- 2. TEST
+  test:
+    name: 2 - Automated tests (API + Selenium)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: pip install -r tests/requirements.txt
+
+      - name: Start the full stack
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 40); do
+            curl -sf http://localhost:8080/api/health && break
+            echo "waiting for stack..."; sleep 3
+          done
+
+      - name: API tests (pytest)
+        run: pytest tests/test_api.py -v
+
+      - name: Selenium UI tests (headless Chrome)
+        run: pytest tests/test_selenium.py -v --html=selenium-report.html --self-contained-html
+
+      - name: Upload Selenium report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selenium-report
+          path: |
+            selenium-report.html
+            tests/screenshots/
+
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v
+
+  # --------------------------------------------------- 3. DOCKER BUILD + PUSH
+  push-images:
+    name: 3 - Build and push Docker images
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push'      # secrets are not available on PRs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-frontend:latest
+            ${{ env.IMAGE_PREFIX }}-frontend:${{ github.sha }}
+
+      - name: Push backend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-backend:latest
+            ${{ env.IMAGE_PREFIX }}-backend:${{ github.sha }}
+
+      - name: Push database
+        uses: docker/build-push-action@v6
+        with:
+          context: ./db
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-db:latest
+            ${{ env.IMAGE_PREFIX }}-db:${{ github.sha }}
+
+  # ------------------------------------------------------ 4. DEPLOY TO K8S
+  deploy:
+    name: 4 - Deploy to Kubernetes
+    runs-on: ubuntu-latest
+    needs: push-images
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+
+      # Creates a throw-away Kubernetes cluster (kind = Kubernetes IN Docker)
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: vulntrack
+
+      - name: Point manifests at my Docker Hub images
+        run: sed -i "s|DOCKERHUB_USER|${{ secrets.DOCKERHUB_USERNAME }}|g" k8s/*.yaml
+
+      - name: Deploy
+        run: |
+          kubectl apply -f k8s/
+          kubectl -n vulntrack rollout status deployment/db --timeout=180s
+          kubectl -n vulntrack rollout status deployment/backend --timeout=180s
+          kubectl -n vulntrack rollout status deployment/frontend --timeout=180s
+
+      - name: Verify deployment
+        run: |
+          kubectl -n vulntrack get pods
+          kubectl -n vulntrack get svc
+          kubectl -n vulntrack port-forward svc/frontend 8081:80 &
+          sleep 5
+          curl -sf http://localhost:8081/api/health

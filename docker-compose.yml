@@ -1,0 +1,57 @@
+services:
+  db:
+    build: ./db
+    image: ${DOCKERHUB_USER:-local}/vulntrack-db:latest
+    container_name: vulntrack-db
+    environment:
+      POSTGRES_DB: vulntrack
+      POSTGRES_USER: vulnuser
+      POSTGRES_PASSWORD: vulnpass
+    volumes:
+      - pgdata:/var/lib/postgresql/data      # persists DB data
+    networks:
+      - vulntrack-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vulnuser -d vulntrack"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    image: ${DOCKERHUB_USER:-local}/vulntrack-backend:latest
+    container_name: vulntrack-backend
+    environment:
+      DB_HOST: db
+      DB_NAME: vulntrack
+      DB_USER: vulnuser
+      DB_PASSWORD: vulnpass
+      SECRET_KEY: change-me-in-production
+      ADMIN_USER: admin
+      ADMIN_PASS: admin123
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - vulntrack-net
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    image: ${DOCKERHUB_USER:-local}/vulntrack-frontend:latest
+    container_name: vulntrack-frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    networks:
+      - vulntrack-net
+    restart: unless-stopped
+
+networks:
+  vulntrack-net:
+    driver: bridge
+
+volumes:
+  pgdata:
